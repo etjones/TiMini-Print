@@ -13,6 +13,36 @@ For package boundaries, read [architecture.md](architecture.md). For profile/mod
 For ToPrint media, encodings and passive status handling, see [ToPrint integration](toprint.md).
 For XEasyLabel HP6-C media and session handling, see [XEasyLabel integration](xeasylabel.md).
 
+## Quick Start: Blocking API
+
+For scripts and other packages that only need to print, `timiniprint.simple`
+wraps the flow below in a blocking API. No `asyncio` code is needed in the
+caller, and it also works when the caller already runs an event loop.
+
+```python
+import timiniprint
+
+printer = timiniprint.find_printer()        # one Bluetooth scan; or find_printer("GB03")
+printer.print_file("label.png")             # connects on first use
+printer.print_text("hello")                 # reuses the open connection
+printer.print_image(pil_image, settings=timiniprint.PrintSettings(blackening=4))
+printer.close()                             # or: with timiniprint.find_printer() as printer:
+```
+
+- `find_printer()` scans every time it is called. Keep the `Printer` object.
+- Print calls block until the job has been sent, and connect when no
+  connection is open. `close()` disconnects; a later print connects again.
+  Open connections are also closed at interpreter exit.
+- Nothing is retried, because a failed job may already be partly printed.
+  A failed connect or send raises `PrinterConnectionError` and drops the
+  connection, so the next print call opens a new one.
+- `PrinterNotReadyError` (paper out, cover open, ...) and document errors
+  (`UnsupportedDocumentError`, `FileNotFoundError`, `DocumentReadError`) leave
+  the connection open. `PrinterNotFoundError` comes from `find_printer()`.
+- Bluetooth work runs on one private background thread. Calls block the
+  calling thread, so an async application should use the async API below.
+- Serial targets and custom connectors: `timiniprint.simple.Printer(device, connector)`.
+
 ## Mental Model
 
 ### Diagnostic log levels
