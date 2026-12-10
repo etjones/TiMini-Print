@@ -37,8 +37,9 @@ printer.close()                             # or: with timiniprint.find_printer(
   A failed connect or send raises `PrinterConnectionError` and drops the
   connection, so the next print call opens a new one.
 - `PrinterNotReadyError` (paper out, cover open, ...) and document errors
-  (`UnsupportedDocumentError`, `FileNotFoundError`, `DocumentReadError`) leave
-  the connection open. `PrinterNotFoundError` comes from `find_printer()`.
+  (`FileNotFoundError`, `DocumentReadError`, `ValueError`) leave the connection
+  open. `UnsupportedDocumentError` is raised before connecting.
+  `PrinterNotFoundError` comes from `find_printer()`.
 - Bluetooth work runs on one private background thread. Calls block the
   calling thread, so an async application should use the async API below.
 - Serial targets and custom connectors: `timiniprint.simple.Printer(device, connector)`.

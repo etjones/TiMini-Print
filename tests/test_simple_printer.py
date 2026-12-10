@@ -14,6 +14,7 @@ from timiniprint.devices import PrinterCatalog, PrinterDevice
 from timiniprint.printing.errors import PrinterNotReadyError
 from timiniprint.protocol import ProtocolJob
 from timiniprint.protocol.status import PrinterStatusCode
+from timiniprint.transport.bluetooth import BluetoothDiscovery, BluetoothScanResult
 from timiniprint.simple import (
     Printer,
     PrinterConnectionError,
@@ -55,16 +56,13 @@ class FakeConnector:
         return connection
 
 
-class FakeDiscovery:
+class FakeDiscovery(BluetoothDiscovery):
     devices: List[PrinterDevice] = []
     scans = 0
 
-    def __init__(self, catalog: PrinterCatalog) -> None:
-        self.catalog = catalog
-
-    async def scan_devices(self, *, timeout: float = 5.0) -> List[PrinterDevice]:
+    async def scan_report(self, **_options: object) -> BluetoothScanResult:
         type(self).scans += 1
-        return list(type(self).devices)
+        return BluetoothScanResult(devices=list(type(self).devices), failures=[], raw_endpoints=[])
 
 
 @pytest.fixture
@@ -113,7 +111,8 @@ def test_printing_runs_on_the_background_loop_thread(device: PrinterDevice, imag
     connector = FakeConnector()
     with Printer(device, connector) as printer:
         printer.print_file(image_path)
-    assert connector.connections[0].send_threads == ["timiniprint-simple"]
+    assert connector.connections[0].send_threads
+    assert threading.current_thread().name not in connector.connections[0].send_threads
 
 
 def test_context_manager_connects_and_disconnects(device: PrinterDevice) -> None:
@@ -184,16 +183,26 @@ def test_connect_failure_raises_connection_error(device: PrinterDevice, image_pa
     assert not printer.connected
 
 
-def test_document_errors_are_raised_before_connecting(device: PrinterDevice, tmp_path: Path) -> None:
+def test_unsupported_extension_is_raised_before_connecting(device: PrinterDevice, tmp_path: Path) -> None:
     connector = FakeConnector()
     printer = Printer(device, connector)
 
     with pytest.raises(UnsupportedDocumentError):
         printer.print_file(str(tmp_path / "input.docx"))
+
+    assert connector.connections == []
+
+
+def test_missing_file_keeps_the_connection(device: PrinterDevice, tmp_path: Path) -> None:
+    connector = FakeConnector()
+    printer = Printer(device, connector)
+
     with pytest.raises(FileNotFoundError):
         printer.print_file(str(tmp_path / "missing.png"))
 
-    assert connector.connections == []
+    assert printer.connected
+    assert sent_job_count(connector) == 0
+    printer.close()
 
 
 def test_unreadable_image_keeps_the_connection(device: PrinterDevice, tmp_path: Path) -> None:

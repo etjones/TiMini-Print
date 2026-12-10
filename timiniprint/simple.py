@@ -13,23 +13,20 @@ or without a running event loop in the caller. They block until done.
 """
 from __future__ import annotations
 
-import asyncio
 import atexit
 import os
 import tempfile
 import threading
 import weakref
-from contextlib import contextmanager
-from typing import Any, Callable, Coroutine, Iterator, Optional, TypeVar
+from typing import Any, Coroutine, Optional, TypeVar
 
 from PIL import Image
 
-from .devices import BluetoothEndpointResolver, PrinterCatalog, PrinterDevice
-from .printing.builder import PrintJobBuilder
+from .background_loop import BleLoop
+from .devices import PrinterCatalog, PrinterDevice
 from .printing.connected import ConnectedPrinter, connect_printer
 from .printing.errors import PrinterNotReadyError
 from .printing.settings import PrintSettings
-from .protocol import ProtocolJob
 from .rendering.errors import DocumentReadError
 from .rendering.formats import SUPPORTED_DOCUMENT_EXTENSIONS
 from .transport.base import PrinterConnector
@@ -49,8 +46,8 @@ __all__ = [
 
 T = TypeVar("T")
 
-_LOOP_THREAD_NAME = "timiniprint-simple"
-_LOOP_START_TIMEOUT_SEC = 2.0
+# Raised while building a job, before anything is sent: the connection stays usable.
+_DOCUMENT_ERRORS = (ValueError, FileNotFoundError, DocumentReadError)
 
 
 class PrinterError(Exception):
@@ -73,52 +70,23 @@ class UnsupportedDocumentError(PrinterError, ValueError):
     """The file extension is not a supported image, PDF or text format."""
 
 
-class _LoopThread:
-    """One daemon thread running an event loop for all blocking calls."""
-
-    def __init__(self) -> None:
-        self._loop = asyncio.new_event_loop()
-        started = threading.Event()
-        self._thread = threading.Thread(
-            target=self._run, args=(started,), name=_LOOP_THREAD_NAME, daemon=True
-        )
-        self._thread.start()
-        if not started.wait(_LOOP_START_TIMEOUT_SEC):
-            raise RuntimeError("Printer event loop did not start")
-
-    def _run(self, started: threading.Event) -> None:
-        asyncio.set_event_loop(self._loop)
-        self._loop.call_soon(started.set)
-        self._loop.run_forever()
-
-    def run(self, coroutine: Coroutine[Any, Any, T]) -> T:
-        """Run a coroutine on the loop thread and block for its result."""
-        if threading.current_thread() is self._thread:
-            coroutine.close()
-            raise RuntimeError("Blocking printer calls cannot run on the printer event-loop thread")
-        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
-        try:
-            return future.result()
-        except KeyboardInterrupt:
-            future.cancel()
-            raise
-
-
-_loop_thread: Optional[_LoopThread] = None
-_loop_thread_lock = threading.Lock()
+_loop: Optional[BleLoop] = None
+_loop_lock = threading.Lock()
 _open_printers: "weakref.WeakSet[Printer]" = weakref.WeakSet()
 
 
-def _shared_loop() -> _LoopThread:
-    global _loop_thread
-    with _loop_thread_lock:
-        if _loop_thread is None:
-            _loop_thread = _LoopThread()
-        return _loop_thread
-
-
 def _run(coroutine: Coroutine[Any, Any, T]) -> T:
-    return _shared_loop().run(coroutine)
+    """Run a coroutine on the shared background loop and block for its result."""
+    global _loop
+    with _loop_lock:
+        if _loop is None:
+            _loop = BleLoop()
+    future = _loop.submit(coroutine)
+    try:
+        return future.result()
+    except KeyboardInterrupt:
+        future.cancel()
+        raise
 
 
 @atexit.register
@@ -131,35 +99,13 @@ def _close_open_printers() -> None:
             pass
 
 
-def _require_supported_document(path: str) -> None:
+def _require_supported_extension(path: str) -> None:
     extension = os.path.splitext(path)[1].lower()
     if extension not in SUPPORTED_DOCUMENT_EXTENSIONS:
         raise UnsupportedDocumentError(
             f"Unsupported file type '{extension}'. Supported: "
             + ", ".join(sorted(SUPPORTED_DOCUMENT_EXTENSIONS))
         )
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"Input file not found: {path}")
-
-
-@contextmanager
-def _temporary_document(suffix: str, write: Callable[[str], None]) -> Iterator[str]:
-    """Yield the path of a temporary document written by ``write``; remove it after."""
-    handle, path = tempfile.mkstemp(suffix=suffix)
-    os.close(handle)
-    try:
-        write(path)
-        yield path
-    finally:
-        os.remove(path)
-
-
-def _write_text(text: str) -> Callable[[str], None]:
-    def write(path: str) -> None:
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
-
-    return write
 
 
 class Printer:
@@ -215,29 +161,31 @@ class Printer:
     def print_file(self, path: str, *, settings: Optional[PrintSettings] = None) -> None:
         """Print an image, PDF or text file, fitted to the printer's paper width.
 
-        Raises ``UnsupportedDocumentError`` or ``FileNotFoundError`` before
-        connecting, ``DocumentReadError`` for unreadable content, and
-        ``ValueError`` for settings the printer cannot honour.
+        Raises ``UnsupportedDocumentError`` before connecting. Once connected,
+        ``FileNotFoundError``, ``DocumentReadError`` (unreadable content) and
+        ``ValueError`` (settings the printer cannot honour) are raised before
+        anything is sent.
         """
-        _require_supported_document(path)
+        _require_supported_extension(path)
         with self._lock:
             connected = self._ensure_connected()
-            job = PrintJobBuilder(
-                connected.printer_device(),
-                settings=settings,
-                runtime_capabilities=connected.print_capabilities(),
-            ).build_from_file(path)
-            self._send(connected, job)
+            self._guarded(connected, connected.print_file(path, settings=settings))
 
     def print_text(self, text: str, *, settings: Optional[PrintSettings] = None) -> None:
         """Print plain text using the printer's text rendering."""
-        with _temporary_document(".txt", _write_text(text)) as path:
-            self.print_file(path, settings=settings)
+        with self._lock:
+            connected = self._ensure_connected()
+            self._guarded(connected, connected.print_text(text, settings=settings))
 
     def print_image(self, image: Image.Image, *, settings: Optional[PrintSettings] = None) -> None:
         """Print an in-memory Pillow image."""
-        with _temporary_document(".png", lambda path: image.save(path, format="PNG")) as path:
+        handle, path = tempfile.mkstemp(suffix=".png")
+        os.close(handle)
+        try:
+            image.save(path, format="PNG")
             self.print_file(path, settings=settings)
+        finally:
+            os.remove(path)
 
     def feed(self) -> None:
         """Advance the paper by the printer's standard feed, when supported."""
@@ -261,14 +209,11 @@ class Printer:
             _open_printers.add(self)
         return self._connected
 
-    def _send(self, connected: ConnectedPrinter, job: ProtocolJob) -> None:
-        self._guarded(connected, connected.send_job(job))
-
     def _guarded(self, connected: ConnectedPrinter, operation: Coroutine[Any, Any, None]) -> None:
-        """Run a printer operation; on a non-printer-status failure drop the connection."""
+        """Run a printer operation; drop the connection unless the failure is benign."""
         try:
             _run(operation)
-        except PrinterNotReadyError:
+        except (PrinterNotReadyError,) + _DOCUMENT_ERRORS:
             raise
         except Exception as error:
             self._drop_connection(connected)
@@ -285,26 +230,16 @@ class Printer:
             pass
 
 
-async def _scan_for_device(name_or_address: Optional[str], timeout: float) -> PrinterDevice:
-    catalog = PrinterCatalog.load()
-    devices = await BluetoothDiscovery(catalog).scan_devices(timeout=timeout)
-    if not devices:
-        raise PrinterNotFoundError("No supported printers found")
-    if name_or_address is None:
-        return devices[0]
-    device = BluetoothEndpointResolver(catalog).select_device(devices, name_or_address)
-    if device is None:
-        found = ", ".join(sorted(candidate.display_name for candidate in devices))
-        raise PrinterNotFoundError(f"No printer matches '{name_or_address}'. Found: {found}")
-    return device
-
-
-def find_printer(name_or_address: Optional[str] = None, *, timeout: float = 5.0) -> Printer:
+def find_printer(name_or_address: Optional[str] = None) -> Printer:
     """Scan Bluetooth once and return a ``Printer`` without connecting to it.
 
-    ``None`` selects the first supported printer found. ``timeout`` is the scan
-    duration in seconds. Keep the returned object: each call scans again.
+    ``None`` selects the first supported printer found. Keep the returned
+    object: each call scans again, for about five seconds.
     Raises ``PrinterNotFoundError`` when nothing matches.
     """
-    device = _run(_scan_for_device(name_or_address, timeout))
+    discovery = BluetoothDiscovery(PrinterCatalog.load())
+    try:
+        device = _run(discovery.resolve_device(name_or_address))
+    except RuntimeError as error:
+        raise PrinterNotFoundError(str(error)) from error
     return Printer(device, BleakBluetoothConnector())
